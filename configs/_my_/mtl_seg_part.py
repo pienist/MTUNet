@@ -121,7 +121,7 @@ test_pipeline = [
 ]
 
 dataset_type = 'MtlDataset'
-data_root = 'data/sirst/'
+data_root = 'sirst_mtl/'
 classes = ('target',)
 seg_classes = ('background', 'target')
 

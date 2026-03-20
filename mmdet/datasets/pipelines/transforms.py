@@ -266,21 +266,25 @@ class Resize:
                 results[key] = results[key].resize(results['img_shape'][:2])
 
     def _resize_seg(self, results):
-        """Resize semantic segmentation map with ``results['scale']``."""
+        """Resize semantic segmentation map with ``results['scale']``.
+        仅处理 2D ndarray 格式的分割掩码。
+        """
         for key in results.get('seg_fields', []):
-            if self.keep_ratio:
-                gt_seg = mmcv.imrescale(
-                    results[key],
-                    results['scale'],
-                    interpolation='nearest',
-                    backend=self.backend)
-            else:
-                gt_seg = mmcv.imresize(
-                    results[key],
-                    results['scale'],
-                    interpolation='nearest',
-                    backend=self.backend)
-            results[key] = gt_seg
+            seg_val = results[key]
+            if isinstance(seg_val, np.ndarray) and seg_val.ndim == 2:
+                if self.keep_ratio:
+                    gt_seg = mmcv.imrescale(
+                        seg_val,
+                        results['scale'],
+                        interpolation='nearest',
+                        backend=self.backend)
+                else:
+                    gt_seg = mmcv.imresize(
+                        seg_val,
+                        results['scale'],
+                        interpolation='nearest',
+                        backend=self.backend)
+                results[key] = gt_seg
 
     def __call__(self, results):
         """Call function to resize images, bounding boxes, masks, semantic
@@ -1749,6 +1753,82 @@ class RandomCenterCropPad:
 
         return cropped_img, border, patch
 
+    def _crop_image_and_paste_2d(self, image, center, size):
+        """裁剪并填充 2D 分割掩码。
+
+        这是 _crop_image_and_paste 的 2D 版本，专为分割掩码设计。
+        与图像版本的核心区别在于：
+          - 图像版本：用 mean pixel 填充超出部分（对 RGB 图像有物理意义）
+          - 2D 版本：用 255（ignore_index）填充，DiceLoss 会忽略这些像素
+
+        坐标系统说明：
+            假设原图尺寸为 (img_h, img_w)，目标尺寸为 (target_h, target_w)，
+            裁剪中心为 (center_y, center_x)。
+
+        与 _crop_image_and_paste 的对比：
+            _crop_image_and_paste:
+                - 要求 image.ndim == 3（H×W×C）
+                - 填充值 = self.mean[i]（逐通道）
+                - 用于 3 通道图像
+
+            _crop_image_and_paste_2d:
+                - 要求 image.ndim == 2（H×W）
+                - 填充值 = 255（统一的 ignore_index）
+                - 用于分割掩码
+
+        Args:
+            image (np array, H x W): 分割掩码，值为 0（背景）、1（目标）
+                                      或 255（填充区）。
+            center (list[int]): 目标裁剪中心的坐标，[center_y, center_x]。
+            size (list[int]): 目标裁剪尺寸，[target_h, target_w]。
+
+        Returns:
+            cropped_seg (np array, target_h x target_w): 裁剪/填充后的掩码。
+            border (np array, 4): 裁剪区域到目标区域四边的距离，
+                                   [top, bottom, left, right]。
+            patch (list[int]): 实际从原图裁剪的区域坐标，[x0, y0, x1, y1]。
+        """
+        center_y, center_x = center
+        target_h, target_w = size
+        img_h, img_w = image.shape
+
+        # 计算实际裁剪区域（与原图边界的交叠部分）
+        # x0, x1: 裁剪区域在原图上的左右边界
+        # y0, y1: 裁剪区域在原图上的上下边界
+        x0 = max(0, center_x - target_w // 2)
+        x1 = min(center_x + target_w // 2, img_w)
+        y0 = max(0, center_y - target_h // 2)
+        y1 = min(center_y + target_h // 2, img_h)
+        patch = np.array((int(x0), int(y0), int(x1), int(y1)))
+
+        # 计算裁剪中心到实际裁剪区域四边的距离
+        # 这些距离用于确定内容粘贴到目标区域的位置
+        left, right = center_x - x0, x1 - center_x
+        top, bottom = center_y - y0, y1 - center_y
+
+        cropped_center_y, cropped_center_x = target_h // 2, target_w // 2
+
+        # 用 255 填充整个目标区域（关键区别：不是用 mean 填充）
+        # 255 是分割任务的标准 ignore_index，DiceLoss/CrossEntropyLoss 会忽略
+        cropped_seg = np.full((target_h, target_w), 255, dtype=image.dtype)
+
+        # 将原图中实际裁剪出的内容，粘贴到目标区域的正确位置
+        # 使得内容区域与目标中心对齐
+        y_slice = slice(cropped_center_y - top, cropped_center_y + bottom)
+        x_slice = slice(cropped_center_x - left, cropped_center_x + right)
+        cropped_seg[y_slice, x_slice] = image[y0:y1, x0:x1]
+
+        # border 记录了：裁剪内容在目标区域中的有效范围
+        # top = 裁剪内容上边距，bottom = 裁剪内容下边距
+        # left = 裁剪内容左边距，right = 裁剪内容右边距
+        border = np.array([
+            cropped_center_y - top, cropped_center_y + bottom,
+            cropped_center_x - left, cropped_center_y + right
+        ],
+                          dtype=np.float32)
+
+        return cropped_seg, border, patch
+
     def _train_aug(self, results):
         """Random crop and around padding the original image.
 
@@ -1774,9 +1854,20 @@ class RandomCenterCropPad:
 
                 cropped_img, border, patch = self._crop_image_and_paste(
                     img, [center_y, center_x], [new_h, new_w])
-                # seg部分也要裁剪
-                # cropped_seg, border_seg, patch_seg = self._crop_image_and_paste(
-                #     results['gt_semantic_seg'], [center_y, center_x], [new_h, new_w])
+
+                # ----------------------------------------------------------
+                # 分割掩码的裁剪处理（与图像裁剪同步）
+                #
+                # 关键点：分割掩码是 2D ndarray（H×W），与 3D 图像（H×W×C）不同：
+                #
+                # _crop_image_and_paste_2d 返回的是一个 tuple：
+                #   (cropped_seg, border, patch)
+                # 其中 cropped_seg 是 H×W 的 ndarray，填充值为 255
+                # ----------------------------------------------------------
+                if 'gt_semantic_seg' in results:
+                    cropped_seg = self._crop_image_and_paste_2d(
+                        results['gt_semantic_seg'],
+                        [center_y, center_x], [new_h, new_w])
 
                 mask = self._filter_boxes(patch, boxes)
                 # if image do not have valid bbox, any crop patch is valid.
@@ -1786,7 +1877,12 @@ class RandomCenterCropPad:
                 results['img'] = cropped_img
                 results['img_shape'] = cropped_img.shape
                 results['pad_shape'] = cropped_img.shape
-                # results['gt_semantic_seg'] = cropped_seg
+
+                # 将裁剪后的分割掩码写回 results
+                # 注意：取 cropped_seg[0]，因为 _crop_image_and_paste_2d 返回的是
+                # (cropped_seg, border, patch) 三元组，只需要第一个元素 cropped_seg
+                if 'gt_semantic_seg' in results:
+                    results['gt_semantic_seg'] = cropped_seg[0]
 
                 x0, y0, x1, y1 = patch
 
@@ -1853,6 +1949,23 @@ class RandomCenterCropPad:
         results['img'] = cropped_img
         results['pad_shape'] = cropped_img.shape
         results['border'] = border
+
+        # ----------------------------------------------------------
+        # 测试时的分割掩码填充处理
+        #
+        # 逻辑与 _train_aug 完全一致：
+        #   - 原图以 [h//2, w//2]（图片中心）为裁剪中心
+        #   - 掩码也以相同中心进行裁剪/填充，保持两者形状同步
+        #
+        # 注意：测试时即使原图尺寸已经 >= target 尺寸，
+        #       也需要将掩码转换为 H×W 的 ndarray 格式，
+        #       确保后续 DefaultFormatBundle 能正确处理
+        # ----------------------------------------------------------
+        if 'gt_semantic_seg' in results:
+            cropped_seg, _, _ = self._crop_image_and_paste_2d(
+                results['gt_semantic_seg'], [h // 2, w // 2],
+                [target_h, target_w])
+            results['gt_semantic_seg'] = cropped_seg
         return results
 
     def __call__(self, results):
